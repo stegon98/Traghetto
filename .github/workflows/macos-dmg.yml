@@ -1,0 +1,57 @@
+name: DMG macOS
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dmg:
+    # Il più vecchio macOS per Apple silicon: le librerie di Homebrew fissano il minimo.
+    runs-on: macos-15
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash  # con pipefail: l'errore resta anche passando da tee
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Dipendenze
+        run: brew install python pygobject3 gtk4 libadwaita adwaita-icon-theme librsvg 2>&1 | tee ci.log
+
+      - name: Ambiente Python
+        run: |
+          check='import gi; gi.require_version("Gtk", "4.0"); gi.require_version("Adw", "1"); from gi.repository import Gtk, Adw'
+          for python in "$(brew --prefix)"/bin/python3 "$(brew --prefix)"/bin/python3.[0-9]*; do
+            if "$python" -c "$check"; then break; fi
+          done
+          "$python" -m venv --system-site-packages .venv
+          .venv/bin/pip install "pyinstaller>=6.9,<7" 2>&1 | tee ci.log
+
+      - name: Test
+        run: .venv/bin/python -m unittest discover -v tests 2>&1 | tee ci.log
+
+      - name: Costruisci il DMG
+        run: PYTHON=.venv/bin/python sh packaging/macos/build-dmg.sh 2>&1 | tee ci.log
+
+      # Il DMG si carica anche se l'autotest fallisce: serve per capire perché.
+      - name: Autotest dell'app, senza Homebrew
+        run: sh packaging/macos/ci-selftest.sh 2>&1 | tee ci.log
+        timeout-minutes: 5
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: Traghetto-macOS-arm64
+          path: dist/macos/*.dmg
+          if-no-files-found: error
+
+      # Le annotazioni si leggono anche senza accedere a GitHub, i log completi no.
+      - name: Riassunto dell'errore
+        if: failure()
+        run: |
+          tail -c 3500 ci.log | python3 -c 'import sys; t = sys.stdin.read(); print("::error title=Ultime righe::" + t.replace("%", "%25").replace("\r", "").replace("\n", "%0A"))'
